@@ -40,6 +40,15 @@ final class MediaKeyTapTests: XCTestCase {
 
     private let systemDefinedType = CGEventType(rawValue: 14)!
 
+    private func keyboardEvent(keyCode: CGKeyCode, isDown: Bool,
+                               modifiers: CGEventFlags,
+                               isRepeat: Bool = false) -> CGEvent {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: isDown)!
+        event.flags = modifiers
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: isRepeat ? 1 : 0)
+        return event
+    }
+
     private func drainMainQueue() {
         let drained = expectation(description: "main queue drained")
         DispatchQueue.main.async { drained.fulfill() }
@@ -93,5 +102,79 @@ final class MediaKeyTapTests: XCTestCase {
         XCTAssertNotNil(repeatResult)
         drainMainQueue()
         XCTAssertTrue(passedThrough.isEmpty, "only a fresh key-down warrants a notice")
+    }
+
+    func testMatchedShortcutSwallowsDownRepeatAndUpButSelectsOnlyOnce() {
+        var selectedTargets: [String] = []
+        let tap = MediaKeyTap(handler: { _ in }, shortcutHandler: {
+            selectedTargets.append($0)
+        })
+        let shortcut = TargetShortcut(
+            keyCode: 4,
+            modifiers: CGEventFlags.maskCommand.rawValue | CGEventFlags.maskShift.rawValue,
+            keyLabel: "H"
+        )
+        tap.updateShortcuts(["helium-youtube": shortcut])
+        let flags: CGEventFlags = [.maskCommand, .maskShift]
+
+        XCTAssertNil(tap.handle(type: .keyDown,
+                                event: keyboardEvent(keyCode: 4, isDown: true,
+                                                     modifiers: flags)))
+        XCTAssertNil(tap.handle(type: .keyDown,
+                                event: keyboardEvent(keyCode: 4, isDown: true,
+                                                     modifiers: flags, isRepeat: true)))
+        XCTAssertNil(tap.handle(type: .keyUp,
+                                event: keyboardEvent(keyCode: 4, isDown: false,
+                                                     modifiers: [])))
+        drainMainQueue()
+        XCTAssertEqual(selectedTargets, ["helium-youtube"])
+    }
+
+    func testUnmatchedAndRecordingPausedShortcutsPassThrough() {
+        var selectedTargets: [String] = []
+        let tap = MediaKeyTap(handler: { _ in }, shortcutHandler: {
+            selectedTargets.append($0)
+        })
+        tap.updateShortcuts([
+            "spotify": TargetShortcut(keyCode: 1,
+                                      modifiers: CGEventFlags.maskCommand.rawValue,
+                                      keyLabel: "S"),
+        ])
+
+        let unmatchedEvent = keyboardEvent(keyCode: 2, isDown: true,
+                                           modifiers: .maskCommand)
+        let unmatched = tap.handle(type: .keyDown, event: unmatchedEvent)
+        tap.shortcutsPaused = true
+        let pausedEvent = keyboardEvent(keyCode: 1, isDown: true,
+                                       modifiers: .maskCommand)
+        let paused = tap.handle(type: .keyDown, event: pausedEvent)
+
+        XCTAssertNotNil(unmatched)
+        XCTAssertNotNil(paused)
+        drainMainQueue()
+        XCTAssertTrue(selectedTargets.isEmpty)
+    }
+
+    func testOrphanShortcutKeyUpPassesThroughAndDoesNotPoisonTheNextPress() {
+        var selectedTargets: [String] = []
+        let tap = MediaKeyTap(handler: { _ in }, shortcutHandler: {
+            selectedTargets.append($0)
+        })
+        tap.updateShortcuts([
+            "spotify": TargetShortcut(keyCode: 1,
+                                      modifiers: CGEventFlags.maskCommand.rawValue,
+                                      keyLabel: "S"),
+        ])
+        let orphanUp = keyboardEvent(keyCode: 1, isDown: false,
+                                     modifiers: .maskCommand)
+        let nextDown = keyboardEvent(keyCode: 1, isDown: true,
+                                     modifiers: .maskCommand)
+        let nextUp = keyboardEvent(keyCode: 1, isDown: false, modifiers: [])
+
+        XCTAssertNotNil(tap.handle(type: .keyUp, event: orphanUp))
+        XCTAssertNil(tap.handle(type: .keyDown, event: nextDown))
+        XCTAssertNil(tap.handle(type: .keyUp, event: nextUp))
+        drainMainQueue()
+        XCTAssertEqual(selectedTargets, ["spotify"])
     }
 }

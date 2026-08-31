@@ -3,7 +3,7 @@ import Foundation
 public enum BuiltInApps {
     public static let all: [AppDefinition] = [
         spotify, music, appleTV, safariYouTube, chromeYouTube, braveYouTube,
-        arcYouTube, vivaldiYouTube, vlc, vox, quickTime, downcast,
+        arcYouTube, vivaldiYouTube, heliumYouTube, vlc, vox, quickTime, downcast,
         iina, amazonMusic, plexamp, deezer,
     ]
 
@@ -180,6 +180,10 @@ public enum BuiltInApps {
     public static let vivaldiYouTube = browserDefinition(
         id: "vivaldi-youtube", displayName: "Vivaldi", bundleID: "com.vivaldi.Vivaldi",
         script: { chromiumScript(application: "Vivaldi", javascript: $0) })
+
+    public static let heliumYouTube = browserDefinition(
+        id: "helium-youtube", displayName: "Helium", bundleID: "net.imput.helium",
+        script: { chromiumScript(application: "Helium", javascript: $0) })
 
     // A call/conference tab (`p.live`) has no transport to drive — pausing a live
     // MediaStream would just freeze the user's view of the meeting — so the

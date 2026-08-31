@@ -29,7 +29,7 @@ final class AppleScriptExecutor: ScriptExecuting {
 }
 
 enum BrowserKind: String, CaseIterable, Sendable {
-    case safari, chrome, brave, arc, vivaldi
+    case safari, chrome, brave, arc, vivaldi, helium
 
     static func target(id: String?) -> BrowserKind? {
         switch id {
@@ -38,6 +38,7 @@ enum BrowserKind: String, CaseIterable, Sendable {
         case "brave-youtube": return .brave
         case "arc-youtube": return .arc
         case "vivaldi-youtube": return .vivaldi
+        case "helium-youtube": return .helium
         default: return nil
         }
     }
@@ -53,6 +54,7 @@ enum BrowserKind: String, CaseIterable, Sendable {
         case .brave: "Brave Browser"
         case .arc: "Arc"
         case .vivaldi: "Vivaldi"
+        case .helium: "Helium"
         }
     }
 
@@ -63,6 +65,7 @@ enum BrowserKind: String, CaseIterable, Sendable {
         case .brave: "com.brave.Browser"
         case .arc: "company.thebrowser.Browser"
         case .vivaldi: "com.vivaldi.Vivaldi"
+        case .helium: "net.imput.helium"
         }
     }
 }
@@ -73,9 +76,8 @@ struct BrowserMediaCandidate: Identifiable, Hashable, Sendable {
     /// indexes, it remains stable when the user reorders tabs and is discarded
     /// on cross-origin navigation rather than ever pointing at a different page.
     let sourceID: String
-    /// Last position observed by the browser scan. This is only a fast-path cache:
-    /// every action validates `sourceID` in the page before doing anything, and
-    /// falls back to an identity-based browser-wide search if the tab moved.
+    /// Last position observed by the browser scan. Every action validates `sourceID`
+    /// in the page before doing anything, so a moved tab becomes a harmless miss.
     let windowIndex: Int
     let tabIndex: Int
     let title: String
@@ -98,6 +100,11 @@ struct BrowserMediaCandidate: Identifiable, Hashable, Sendable {
 struct BrowserMediaScan: Sendable {
     let injectionAvailable: Bool
     let candidates: [BrowserMediaCandidate]
+}
+
+struct BrowserMediaCommandResult: Equatable, Sendable {
+    let performed: Bool
+    let staleCandidate: Bool
 }
 
 /// Discovers media-bearing tabs and marks one tab for the static browser command
@@ -173,8 +180,7 @@ final class BrowserMediaController: @unchecked Sendable {
         perform(.playPause, on: candidate)
     }
 
-    /// Read one exact browser source using the scan's cached location as a fast
-    /// path and its page-owned source ID as the authority.
+    /// Read one exact browser source using its page-owned source ID as the authority.
     func isPlaying(_ candidate: BrowserMediaCandidate) -> Bool? {
         let result = executor.run(playbackStateScript(candidate))
         guard result.succeeded else { return nil }
@@ -193,6 +199,46 @@ final class BrowserMediaController: @unchecked Sendable {
         case .previous: script = previousScript(candidate)
         }
         return executor.run(script).succeeded
+    }
+
+    /// Use the exact page-owned candidate when one exists. A miss is reported so
+    /// AppState can refresh discovery off the user-command queue; retrying another
+    /// tab in the same keypress could both wait twice and toggle twice.
+    func perform(
+        _ command: MediaCommand,
+        in browser: BrowserKind,
+        candidate: BrowserMediaCandidate?
+    ) -> BrowserMediaCommandResult {
+        if let candidate {
+            let performed = perform(command, on: candidate)
+            return BrowserMediaCommandResult(
+                performed: performed,
+                staleCandidate: !performed
+            )
+        }
+        return BrowserMediaCommandResult(
+            performed: performOnActiveTab(command, in: browser),
+            staleCandidate: false
+        )
+    }
+
+    func performOnActiveTab(_ command: MediaCommand, in browser: BrowserKind) -> Bool {
+        let javascript: String
+        switch command {
+        case .playPause:
+            javascript = """
+            (() => { \(BrowserJS.pick) const p = bhPick(); if (!p || p.live) return 'NO'; const youtube = document.querySelector('.ytp-play-button'); if (youtube) youtube.click(); else if (p.el.paused || p.el.ended) void p.el.play(); else p.el.pause(); return 'MATCH'; })()
+            """
+        case .next:
+            javascript = """
+            (() => { const b = document.querySelector('.ytp-next-button'); if (!b) return 'NO'; b.click(); return 'MATCH'; })()
+            """
+        case .previous:
+            javascript = """
+            (() => { const b = document.querySelector('.ytp-prev-button'); if (!b) return 'NO'; b.click(); return 'MATCH'; })()
+            """
+        }
+        return executor.run(activeTabActionScript(javascript, browser: browser)).succeeded
     }
 
     private func scanScript(_ browser: BrowserKind) -> String {
@@ -266,23 +312,6 @@ final class BrowserMediaController: @unchecked Sendable {
                     set playbackState to queryResult
                 end if
             end try
-            if targetFound is false then
-                repeat with browserWindow in windows
-                    repeat with candidateTab in tabs of browserWindow
-                        try
-                            set queryResult to \(evaluate)
-                            if queryResult is not "NO" then
-                                set targetFound to true
-                                set playbackState to queryResult
-                                exit repeat
-                            end if
-                        end try
-                    end repeat
-                    if targetFound then
-                        exit repeat
-                    end if
-                end repeat
-            end if
         end tell
         if targetFound is false then error "Selected browser media source is no longer available"
         return playbackState
@@ -303,9 +332,9 @@ final class BrowserMediaController: @unchecked Sendable {
         return targetedActionScript(js, candidate: candidate)
     }
 
-    /// Try the scan's last-known tab first, but treat it strictly as a cache. The
-    /// page-owned source id is validated before the JS can act, so a reordered or
-    /// replaced tab is harmless. A cache miss falls back to the safe identity scan.
+    /// Try the scan's last-known tab and validate the page-owned source id before
+    /// acting. A reordered or replaced tab is a harmless miss; AppState refreshes
+    /// discovery off the user-command queue.
     private func targetedActionScript(
         _ javascript: String,
         candidate: BrowserMediaCandidate
@@ -322,24 +351,27 @@ final class BrowserMediaController: @unchecked Sendable {
                 set actionResult to \(evaluate)
                 if actionResult is "MATCH" then set targetFound to true
             end try
-            if targetFound is false then
-                repeat with browserWindow in windows
-                    repeat with candidateTab in tabs of browserWindow
-                        try
-                            set actionResult to \(evaluate)
-                            if actionResult is "MATCH" then
-                                set targetFound to true
-                                exit repeat
-                            end if
-                        end try
-                    end repeat
-                    if targetFound then
-                        exit repeat
-                    end if
-                end repeat
-            end if
         end tell
         if targetFound is false then error "Selected browser media source is no longer available"
+        return true
+        """
+    }
+
+    private func activeTabActionScript(_ javascript: String, browser: BrowserKind) -> String {
+        let candidate = browser == .safari
+            ? "current tab of front window"
+            : "active tab of front window"
+        let evaluate = browser == .safari
+            ? "do JavaScript javascriptSource in candidateTab"
+            : "execute candidateTab javascript javascriptSource"
+        return """
+        set javascriptSource to "\(javascript)"
+        tell application "\(browser.applicationName)"
+            if not (exists front window) then error "Browser has no active tab"
+            set candidateTab to \(candidate)
+            set actionResult to \(evaluate)
+        end tell
+        if actionResult is not "MATCH" then error "Active browser tab has no media control"
         return true
         """
     }

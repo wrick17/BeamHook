@@ -3,6 +3,12 @@ import BeamhookKit
 @testable import Beamhook
 
 final class BrowserMediaControllerTests: XCTestCase {
+    func testHeliumUsesTheChromiumBrowserRoute() {
+        XCTAssertEqual(BrowserKind.target(id: "helium-youtube"), .helium)
+        XCTAssertEqual(BrowserKind.browser(bundleID: "net.imput.helium"), .helium)
+        XCTAssertEqual(BrowserKind.helium.applicationName, "Helium")
+    }
+
     func testCandidateIdentitySurvivesTabReordering() {
         let executor = RecordingScriptExecutor()
         let controller = BrowserMediaController(executor: executor)
@@ -55,6 +61,7 @@ final class BrowserMediaControllerTests: XCTestCase {
         XCTAssertTrue(script?.contains("x.volume = 75 / 100") == true)
         XCTAssertTrue(script?.contains("set candidateTab to tab 9 of window 4") == true)
         XCTAssertTrue(script?.contains("targetFound is false") == true)
+        XCTAssertFalse(script?.contains("repeat with browserWindow in windows") == true)
     }
 
     func testPlayPauseResolvesExactSourceIdentityInsideBrowser() {
@@ -66,16 +73,8 @@ final class BrowserMediaControllerTests: XCTestCase {
 
         let script = try? XCTUnwrap(executor.scripts.last)
         XCTAssertTrue(script?.contains(candidate.sourceID) == true)
-        XCTAssertTrue(script?.contains("repeat with browserWindow in windows") == true)
+        XCTAssertFalse(script?.contains("repeat with browserWindow in windows") == true)
         XCTAssertTrue(script?.contains("set candidateTab to tab 9 of window 4") == true)
-        XCTAssertTrue(script?.contains("if targetFound then") == true)
-        let cachedLookup = script?.range(of: "set candidateTab to tab 9 of window 4")
-        let fallbackLookup = script?.range(of: "repeat with browserWindow in windows")
-        XCTAssertNotNil(cachedLookup)
-        XCTAssertNotNil(fallbackLookup)
-        if let cachedLookup, let fallbackLookup {
-            XCTAssertLessThan(cachedLookup.lowerBound, fallbackLookup.lowerBound)
-        }
         XCTAssertTrue(script?.contains("p.el.pause()") == true)
         XCTAssertTrue(script?.contains("p.el.play()") == true)
         XCTAssertFalse(script?.contains("set targetTab to tab") == true)
@@ -94,14 +93,55 @@ final class BrowserMediaControllerTests: XCTestCase {
         let script = try? XCTUnwrap(executor.scripts.last)
         XCTAssertTrue(script?.contains(candidate.sourceID) == true)
         XCTAssertTrue(script?.contains("set candidateTab to tab 9 of window 4") == true)
-        XCTAssertTrue(script?.contains("repeat with browserWindow in windows") == true)
-        let cachedLookup = script?.range(of: "set candidateTab to tab 9 of window 4")
-        let fallbackLookup = script?.range(of: "repeat with browserWindow in windows")
-        XCTAssertNotNil(cachedLookup)
-        XCTAssertNotNil(fallbackLookup)
-        if let cachedLookup, let fallbackLookup {
-            XCTAssertLessThan(cachedLookup.lowerBound, fallbackLookup.lowerBound)
-        }
+        XCTAssertFalse(script?.contains("repeat with browserWindow in windows") == true)
+    }
+
+    func testPendingOrMissingCandidateUsesOnlyTheActiveTab() {
+        let executor = RecordingScriptExecutor()
+        let controller = BrowserMediaController(executor: executor)
+
+        let result = controller.perform(.playPause, in: .helium, candidate: nil)
+
+        XCTAssertEqual(result, BrowserMediaCommandResult(
+            performed: true,
+            staleCandidate: false
+        ))
+        XCTAssertEqual(executor.scripts.count, 1)
+        XCTAssertTrue(executor.scripts[0].contains("active tab of front window"))
+        XCTAssertFalse(executor.scripts[0].contains("repeat with browserWindow in windows"))
+    }
+
+    func testActiveHeliumActionAppleScriptCompiles() throws {
+        let executor = RecordingScriptExecutor()
+        let controller = BrowserMediaController(executor: executor)
+
+        XCTAssertTrue(controller.performOnActiveTab(.playPause, in: .helium))
+
+        let source = try XCTUnwrap(executor.scripts.last)
+        let script = try XCTUnwrap(NSAppleScript(source: source))
+        var error: NSDictionary?
+        XCTAssertTrue(script.compileAndReturnError(&error), "\(error ?? [:])")
+    }
+
+    func testStaleCandidateUsesOneCommandAndRequestsRefreshWithoutRetrying() {
+        let executor = RecordingScriptExecutor()
+        let controller = BrowserMediaController(executor: executor)
+        executor.queuedResults = [
+            ScriptResult(output: nil, succeeded: false),
+        ]
+
+        let result = controller.perform(.playPause, in: .helium, candidate: makeCandidate(
+            browser: .helium
+        ))
+
+        XCTAssertEqual(result, BrowserMediaCommandResult(
+            performed: false,
+            staleCandidate: true
+        ))
+        XCTAssertEqual(executor.scripts.count, 1)
+        XCTAssertTrue(executor.scripts[0].contains("set candidateTab to tab 9 of window 4"))
+        XCTAssertFalse(executor.scripts[0].contains("active tab of front window"))
+        XCTAssertFalse(executor.scripts[0].contains("repeat with browserWindow in windows"))
     }
 
     func testPlaybackStateReturnsNilWhenExactSourceCannotBeRead() {
@@ -505,9 +545,11 @@ private final class RecordingScriptExecutor: ScriptExecuting {
     var scripts: [String] = []
     var output: String? = "true"
     var succeeds = true
+    var queuedResults: [ScriptResult] = []
 
     func run(_ source: String) -> ScriptResult {
         scripts.append(source)
+        if !queuedResults.isEmpty { return queuedResults.removeFirst() }
         return ScriptResult(output: output, succeeded: succeeds)
     }
 }

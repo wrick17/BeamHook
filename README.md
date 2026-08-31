@@ -32,7 +32,7 @@ requires macOS 14.2. Tested on macOS Tahoe 26.5.
 
 > [!IMPORTANT]
 > Firefox is not supported. Browser control works with Safari, Chrome, Brave,
-> Arc, and Vivaldi.
+> Arc, Vivaldi, and Helium.
 
 ## Features
 
@@ -48,7 +48,7 @@ requires macOS 14.2. Tested on macOS Tahoe 26.5.
   be turned off in Settings. (A menu-driven app launched with an empty queue —
   TIDAL, for instance — has nothing to play.)
 - Built in: Spotify, Apple Music, Apple TV, Safari, Chrome, Brave, Arc,
-  Vivaldi, VLC, VOX, QuickTime Player, and Downcast.
+  Vivaldi, Helium, VLC, VOX, QuickTime Player, and Downcast.
 - Also built in, driven through their menus rather than AppleScript: IINA,
   Amazon Music, Plexamp, and Deezer. IINA is tested; the other three are not yet
   — if one does nothing when you press play,

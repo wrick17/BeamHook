@@ -13,10 +13,14 @@ private let kSystemDefinedEventType: UInt32 = 14
 /// flags and the run-loop handoff are protected by `stateLock`.
 final class MediaKeyTap: @unchecked Sendable {
     typealias Handler = (MediaKey) -> Void
+    typealias ShortcutHandler = (String) -> Void
 
     private struct RoutingState {
         var transportKeysHijacked = true
         var volumeKeysHijacked = false
+        var shortcutTargets: [TargetShortcut: String] = [:]
+        var shortcutsPaused = false
+        var consumedShortcutKeyCodes = Set<UInt16>()
     }
 
     private let handler: Handler
@@ -25,6 +29,7 @@ final class MediaKeyTap: @unchecked Sendable {
     /// has already been passed through by the time this runs — so the app can
     /// explain where the key actually went instead of appearing to drop it.
     private let passthroughHandler: Handler?
+    private let shortcutHandler: ShortcutHandler?
     private let stateLock = NSLock()
     private var routingState = RoutingState()
 
@@ -42,6 +47,19 @@ final class MediaKeyTap: @unchecked Sendable {
         set { withStateLock { routingState.volumeKeysHijacked = newValue } }
     }
 
+    var shortcutsPaused: Bool {
+        get { withStateLock { routingState.shortcutsPaused } }
+        set { withStateLock { routingState.shortcutsPaused = newValue } }
+    }
+
+    func updateShortcuts(_ shortcuts: [String: TargetShortcut]) {
+        withStateLock {
+            routingState.shortcutTargets = shortcuts.keys.sorted().reduce(into: [:]) { result, id in
+                if let shortcut = shortcuts[id], result[shortcut] == nil { result[shortcut] = id }
+            }
+        }
+    }
+
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var thread: Thread?
@@ -50,9 +68,12 @@ final class MediaKeyTap: @unchecked Sendable {
     /// Both handlers are always invoked on the main thread, for fresh (non-repeat)
     /// key-downs only: `handler` for transport keys the tap swallowed and routed,
     /// `passthroughHandler` for transport keys it handed back to macOS.
-    init(handler: @escaping Handler, passthroughHandler: Handler? = nil) {
+    init(handler: @escaping Handler,
+         passthroughHandler: Handler? = nil,
+         shortcutHandler: ShortcutHandler? = nil) {
         self.handler = handler
         self.passthroughHandler = passthroughHandler
+        self.shortcutHandler = shortcutHandler
     }
 
     func start() {
@@ -73,7 +94,9 @@ final class MediaKeyTap: @unchecked Sendable {
     }
 
     private func createTap() {
-        let mask = CGEventMask(1) << CGEventMask(kSystemDefinedEventType)
+        let mask = (CGEventMask(1) << CGEventMask(kSystemDefinedEventType))
+            | (CGEventMask(1) << CGEventMask(CGEventType.keyDown.rawValue))
+            | (CGEventMask(1) << CGEventMask(CGEventType.keyUp.rawValue))
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
             let mySelf = Unmanaged<MediaKeyTap>.fromOpaque(userInfo!).takeUnretainedValue()
             return mySelf.handle(type: type, event: event)
@@ -106,6 +129,10 @@ final class MediaKeyTap: @unchecked Sendable {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
+        }
+
+        if type == .keyDown || type == .keyUp {
+            return handleShortcut(type: type, event: event)
         }
 
         guard type.rawValue == kSystemDefinedEventType,
@@ -156,6 +183,39 @@ final class MediaKeyTap: @unchecked Sendable {
 
         // Everything else (volume keys when not hijacked, mute, ff/rewind) passes through.
         return Unmanaged.passUnretained(event)
+    }
+
+    private func handleShortcut(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let keyCode = UInt16(
+            truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)
+        )
+        let shortcut = TargetShortcut(
+            keyCode: keyCode,
+            modifiers: event.flags.rawValue,
+            keyLabel: ""
+        )
+        let match = withStateLock { () -> (consumed: Bool, targetID: String?) in
+            if routingState.consumedShortcutKeyCodes.contains(keyCode) {
+                if type == .keyUp { routingState.consumedShortcutKeyCodes.remove(keyCode) }
+                return (true, nil)
+            }
+            guard type == .keyDown,
+                  !routingState.shortcutsPaused,
+                  let targetID = routingState.shortcutTargets[shortcut]
+            else { return (false, nil) }
+            routingState.consumedShortcutKeyCodes.insert(keyCode)
+            return (true, targetID)
+        }
+        guard match.consumed else { return Unmanaged.passUnretained(event) }
+
+        if let targetID = match.targetID,
+           type == .keyDown,
+           event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+            DispatchQueue.main.async { [weak self] in self?.shortcutHandler?(targetID) }
+        }
+        // Once a chord matches, swallow its down, repeats, and up so it never
+        // also reaches whichever app happens to be frontmost.
+        return nil
     }
 
     /// Send a normal system play/pause key pair. Used by the menu button when a

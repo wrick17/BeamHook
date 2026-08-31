@@ -20,6 +20,17 @@ struct PlaybackObservation: Equatable {
     fileprivate let revision: UInt64
 }
 
+struct BrowserTransportValidation {
+    private(set) var injectionCapable = Set<BrowserKind>()
+
+    mutating func record(_ available: Bool, for browser: BrowserKind) {
+        if available { injectionCapable.insert(browser) }
+        else { injectionCapable.remove(browser) }
+    }
+
+    func canReuse(_ browser: BrowserKind) -> Bool { injectionCapable.contains(browser) }
+}
+
 /// Small, testable state machine for the menu's optimistic play/pause control.
 /// Every mutation is tagged with its playback context; late polls and command
 /// completions from an earlier hook are ignored.
@@ -91,6 +102,7 @@ final class AppState: ObservableObject {
     let store: AppDefinitionStore
     let registry: AppRegistry
     let targetManager: TargetManager
+    let shortcutStore: TargetShortcutStore
     let permissions = PermissionsManager()
 
     private let tap: MediaKeyTap
@@ -112,6 +124,8 @@ final class AppState: ObservableObject {
     private var browserSourceRecency: [String: UInt64] = [:]
     private var playingBrowserSourceIDs = Set<String>()
     private var browserSourceRecencySequence: UInt64 = 0
+    private var browserTransportValidation = BrowserTransportValidation()
+    private(set) var browserTransportCommandInFlight = false
     /// Coalescing state for volume-key repeats (main-actor isolated → race-free):
     /// each key press bumps `pendingVolumeSteps`; a single drain task applies the
     /// net delta off-main, so a held key never stacks up blocked Apple-event sends.
@@ -129,6 +143,7 @@ final class AppState: ObservableObject {
         }
     }
     @Published var availableApps: [AppDefinition]
+    @Published private(set) var targetShortcuts: [String: TargetShortcut]
     /// Bundle ids from `availableApps` that resolve to something on disk.
     /// Refreshed when the popover opens; see `refreshInstalledApps`.
     @Published private(set) var installedBundleIDs: Set<String> = []
@@ -185,13 +200,16 @@ final class AppState: ObservableObject {
                                    presser: AXMenuItemPresser(),
                                    presence: WorkspacePresenceChecker())
         let targetManager = TargetManager(defaults: .standard, resolver: registry, runner: scripting)
+        let shortcutStore = TargetShortcutStore()
         self.targetLauncher = TargetLauncher(launcher: WorkspaceAppLauncher(), runner: scripting)
 
         self.store = store
         self.registry = registry
         self.targetManager = targetManager
+        self.shortcutStore = shortcutStore
         self.selectedTargetID = targetManager.selectedTargetID
         self.availableApps = store.allDefinitions()
+        self.targetShortcuts = shortcutStore.load()
 
         // Default the target to Spotify on first run — or if the persisted target no
         // longer resolves (e.g. a built-in was removed/renamed, like Swinsian), so a
@@ -214,6 +232,9 @@ final class AppState: ObservableObject {
             },
             passthroughHandler: { key in
                 MainActor.assumeIsolated { handlerBox.state?.handlePassedThroughKey(key) }
+            },
+            shortcutHandler: { id in
+                MainActor.assumeIsolated { handlerBox.state?.setTarget(id) }
             })
         self.tap = tap
         self.watchdog = TapWatchdog(tap: tap)
@@ -230,6 +251,7 @@ final class AppState: ObservableObject {
             .store(in: &cancellables)
 
         handlerBox.state = self
+        updateShortcutRouting()
         // Seed this now rather than waiting for the first popover: the target menu
         // disables uninstalled apps, and an empty set would disable every one of
         // them if the menu were ever built before `setMenuVisible(true)` lands.
@@ -249,15 +271,28 @@ final class AppState: ObservableObject {
         case .volumeDown: nudgeVolume(up: false)
         default:
             guard let command = key.command else { return }
-            if selectedTargetIsBrowser, browserMediaInjectionAvailable == true {
-                guard let candidate = selectedBrowserMediaCandidate,
-                      candidate.supportsTransport
-                else { return }
-                Task {
-                    let performed = await self.performBrowserCommand(command, on: candidate)
-                    guard performed, command == .playPause else { return }
-                    await self.announcePlayPause()
-                }
+            if let browser = BrowserKind.target(id: selectedTargetID) {
+                let candidate = browserMediaInjectionAvailable == true
+                    ? selectedBrowserMediaCandidate : nil
+                if let candidate, !candidate.supportsTransport { return }
+                let commandContext = playbackTargetContext
+                enqueueBrowserTransportCommand(
+                    perform: {
+                        await self.performBrowserCommand(
+                            command,
+                            in: browser,
+                            candidate: candidate
+                        )
+                    },
+                    completion: { result in
+                        guard commandContext == self.playbackTargetContext else { return }
+                        if result.staleCandidate {
+                            Task { await self.refreshBrowserMedia() }
+                        }
+                        guard result.performed, command == .playPause else { return }
+                        await self.announcePlayPause()
+                    }
+                )
             } else {
                 Task {
                     let routed = await self.targetManager.route(key)
@@ -273,6 +308,23 @@ final class AppState: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    /// Browser Apple events may each wait for the system timeout. Do not let key
+    /// repeats turn one slow event into a long serial backlog.
+    func enqueueBrowserTransportCommand(
+        perform: @escaping @MainActor () async -> BrowserMediaCommandResult,
+        completion: @escaping @MainActor (BrowserMediaCommandResult) async -> Void
+    ) {
+        guard !browserTransportCommandInFlight else { return }
+        browserTransportCommandInFlight = true
+        Task {
+            let result = await perform()
+            // Only the transport Apple event is single-flight. Poll-lane refresh
+            // and HUD confirmation must not suppress the next hardware key.
+            browserTransportCommandInFlight = false
+            await completion(result)
         }
     }
 
@@ -305,11 +357,9 @@ final class AppState: ObservableObject {
     /// the only feedback that the key went where the user hooked it rather than
     /// to whatever macOS would have picked.
     ///
-    /// The resulting state is read on the command lane, queued directly behind
-    /// the toggle that just ran, so the glyph shows what actually happened
-    /// instead of a guess. That costs one round-trip before the overlay appears
-    /// (the volume overlay already waits the same way); an app that reports no
-    /// state at all still gets an overlay, just a direction-neutral one.
+    /// Browser confirmation uses the polling lane so the next hardware key never
+    /// waits behind the HUD read. An app that reports no state still gets an
+    /// overlay, just a direction-neutral one.
     private func announcePlayPause() async {
         guard showPlayPauseHUD, let def = currentTargetDefinition() else { return }
         let context = playbackTargetContext
@@ -485,11 +535,11 @@ final class AppState: ObservableObject {
         await targetPlayingState(in: context, using: pollRunner)
     }
 
-    /// Read immediately after a user command on the command lane. Since the toggle
-    /// has already completed, this is queued directly behind it and authoritatively
-    /// reconciles the optimistic icon without waiting for the periodic poll.
+    /// Read immediately after a user command. Browser follow-up stays on the poll
+    /// lane so its Apple event can never sit in front of the next hardware key.
     func confirmTargetPlaying(in context: PlaybackTargetContext) async -> Bool? {
-        await targetPlayingState(in: context, using: scripting)
+        let runner = BrowserKind.target(id: context.targetID) == nil ? scripting : pollRunner
+        return await targetPlayingState(in: context, using: runner)
     }
 
     private func targetPlayingState(
@@ -581,9 +631,27 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func performBrowserCommand(
+        _ command: MediaCommand,
+        in browser: BrowserKind,
+        candidate: BrowserMediaCandidate?
+    ) async -> BrowserMediaCommandResult {
+        await scripting.run { [browserMediaController] in
+            browserMediaController.perform(command, in: browser, candidate: candidate)
+        }
+    }
+
     func setTarget(_ id: String?) {
-        selectedTargetID = id
-        targetManager.selectedTargetID = id
+        let isSameTarget = id == selectedTargetID
+        if isSameTarget {
+            guard let browser = BrowserKind.target(id: id),
+                  browserMediaInjectionAvailable != true,
+                  !browserTransportValidation.canReuse(browser)
+            else { return }
+        } else {
+            selectedTargetID = id
+            targetManager.selectedTargetID = id
+        }
         configureBrowserTransportForPendingScan()
         updateVolumeHijack()
         // Scan the hooked browser now instead of leaving it to the menu's
@@ -641,23 +709,21 @@ final class AppState: ObservableObject {
         }
 
         guard isRunning(bundleID: browser.bundleID) else {
-            browserTargetRunning = false
-            browserMediaInjectionAvailable = false
-            browserMediaCandidates = []
-            selectedBrowserMediaID = nil
-            tap.transportKeysHijacked = false
+            markBrowserNotRunning(browser)
             return
         }
         browserTargetRunning = true
+        let scanContext = playbackTargetContext
 
         let scan = await pollRunner.run { [browserMediaController] in
             browserMediaController.scan(browser)
         }
-        guard BrowserKind.target(id: selectedTargetID) == browser else { return }
-
-        browserMediaInjectionAvailable = scan.injectionAvailable
-        browserMediaCandidates = scan.candidates
-        tap.transportKeysHijacked = scan.injectionAvailable
+        guard acceptBrowserScan(
+            scan,
+            for: browser,
+            context: scanContext,
+            browserIsRunning: isRunning(bundleID: browser.bundleID)
+        ) else { return }
 
         guard scan.injectionAvailable, !scan.candidates.isEmpty else {
             selectedBrowserMediaID = nil
@@ -691,7 +757,7 @@ final class AppState: ObservableObject {
         guard let candidate = browserMediaCandidates.first(where: { $0.id == id }) else { return }
         selectedBrowserMediaID = id
         Task {
-            _ = await scripting.run { [browserMediaController] in
+            _ = await pollRunner.run { [browserMediaController] in
                 browserMediaController.select(candidate)
             }
             await refreshBrowserMedia()
@@ -815,20 +881,91 @@ final class AppState: ObservableObject {
             browserMediaCandidates = []
             selectedBrowserMediaID = nil
             tap.transportKeysHijacked = false
-        } else if selectedTargetIsBrowser {
+        } else if let browser = BrowserKind.target(id: selectedTargetID) {
+            let cached = browserMediaInjectionAvailable == true
+                && browserMediaCandidates.contains { $0.browser == browser }
+            if cached { browserTransportValidation.record(true, for: browser) }
             browserMediaInjectionAvailable = nil
             browserTargetRunning = nil
             browserMediaCandidates = []
             selectedBrowserMediaID = nil
-            tap.transportKeysHijacked = false
+            // Built-in browser targets have concrete active-tab scripts. Take the
+            // key immediately while their asynchronous discovery refresh runs.
+            tap.transportKeysHijacked = true
         } else {
             tap.transportKeysHijacked = true
         }
     }
 
+    func browserScanIsCurrent(_ context: PlaybackTargetContext) -> Bool {
+        context == playbackTargetContext
+    }
+
+    @discardableResult
+    func acceptBrowserScan(
+        _ scan: BrowserMediaScan,
+        for browser: BrowserKind,
+        context: PlaybackTargetContext,
+        browserIsRunning: Bool
+    ) -> Bool {
+        guard browserIsRunning else {
+            markBrowserNotRunning(browser)
+            return false
+        }
+        guard BrowserKind.target(id: context.targetID) == browser,
+              browserScanIsCurrent(context)
+        else { return false }
+        browserTransportValidation.record(scan.injectionAvailable, for: browser)
+        browserMediaInjectionAvailable = scan.injectionAvailable
+        browserMediaCandidates = scan.candidates
+        // The user explicitly selected this running browser. A transient tab-scan
+        // failure must not hand the next key back to macOS and therefore Spotify.
+        // Until discovery recovers, handleKey uses the browser's active tab.
+        tap.transportKeysHijacked = true
+        return true
+    }
+
+    func markBrowserNotRunning(_ browser: BrowserKind) {
+        guard BrowserKind.target(id: selectedTargetID) == browser else { return }
+        browserTransportValidation.record(false, for: browser)
+        browserTargetRunning = false
+        browserMediaInjectionAvailable = false
+        browserMediaCandidates = []
+        selectedBrowserMediaID = nil
+        tap.transportKeysHijacked = false
+    }
+
+    var transportKeysHijacked: Bool { tap.transportKeysHijacked }
+
     func reloadApps() {
         availableApps = store.allDefinitions()
         refreshInstalledApps()
+        updateShortcutRouting()
+    }
+
+    @discardableResult
+    func assignShortcut(_ shortcut: TargetShortcut, to targetID: String) -> TargetShortcutAssignment {
+        let result = shortcutStore.assign(shortcut, to: targetID)
+        if result == .saved {
+            targetShortcuts = shortcutStore.load()
+            updateShortcutRouting()
+        }
+        return result
+    }
+
+    func clearShortcut(for targetID: String) {
+        shortcutStore.remove(targetID: targetID)
+        targetShortcuts = shortcutStore.load()
+        updateShortcutRouting()
+    }
+
+    func setShortcutRecording(_ recording: Bool) {
+        tap.shortcutsPaused = recording
+    }
+
+    private func updateShortcutRouting() {
+        let availableIDs = Set(availableApps.map(\.id))
+        tap.updateShortcuts(targetShortcuts.filter { availableIDs.contains($0.key) })
     }
 
     func setLoginItem(_ enabled: Bool) {
@@ -930,7 +1067,7 @@ final class AppState: ObservableObject {
     /// YouTube tab is better served by arriving in Safari than by nothing
     /// happening when the tab has since closed.
     func focusBrowserSource(_ candidate: BrowserMediaCandidate) async {
-        await scripting.run { [browserMediaController] in
+        await pollRunner.run { [browserMediaController] in
             _ = browserMediaController.focus(candidate)
         }
         activate(bundleID: candidate.browser.bundleID)

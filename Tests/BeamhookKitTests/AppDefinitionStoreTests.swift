@@ -20,6 +20,7 @@ final class AppDefinitionStoreTests: XCTestCase {
         XCTAssertTrue(ids.contains("brave-youtube"))
         XCTAssertTrue(ids.contains("arc-youtube"))
         XCTAssertTrue(ids.contains("vivaldi-youtube"))
+        XCTAssertTrue(ids.contains("helium-youtube"))
         XCTAssertTrue(BuiltInApps.all.allSatisfy { $0.isBuiltIn })
     }
 
@@ -30,10 +31,12 @@ final class AppDefinitionStoreTests: XCTestCase {
             BuiltInApps.braveYouTube,
             BuiltInApps.arcYouTube,
             BuiltInApps.vivaldiYouTube,
+            BuiltInApps.heliumYouTube,
         ]
         XCTAssertEqual(browsers.map(\.bundleID), [
             "com.apple.Safari", "com.google.Chrome", "com.brave.Browser",
             "company.thebrowser.Browser", "com.vivaldi.Vivaldi",
+            "net.imput.helium",
         ])
         for browser in browsers {
             XCTAssertTrue(browser.playPauseScript.contains(".ytp-play-button"))

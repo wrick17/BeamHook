@@ -80,6 +80,9 @@ final class AudioProcessMonitor: ObservableObject {
         if rawBundleID == "com.vivaldi.Vivaldi" || rawBundleID.hasPrefix("com.vivaldi.Vivaldi.helper") {
             return ("Vivaldi", "com.vivaldi.Vivaldi")
         }
+        if rawBundleID == "net.imput.helium" || rawBundleID.hasPrefix("net.imput.helium.helper") {
+            return ("Helium", "net.imput.helium")
+        }
         return nil
     }
 
