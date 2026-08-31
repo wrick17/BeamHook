@@ -10,6 +10,11 @@
 <p align="center">Hook your media keys to a specific app.</p>
 
 <p align="center">
+  This repository is a fork of the original
+  <a href="https://github.com/ppixu/beamhook">ppixu/beamhook</a> project.
+</p>
+
+<p align="center">
   <a href="https://beamhook.app/"><b>Website</b></a>
   &nbsp;•&nbsp;
   <a href="https://ppixu.gumroad.com/l/beamhook"><b>Get the official build (€5)</b></a>

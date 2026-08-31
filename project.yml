@@ -15,8 +15,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.1.10"
-    CURRENT_PROJECT_VERSION: "16"
+    MARKETING_VERSION: "1.1.12"
+    CURRENT_PROJECT_VERSION: "18"
     CODE_SIGN_STYLE: Automatic
     ARCHS: "$(ARCHS_STANDARD)"
     # Identity of a locally built copy, defined once here because more than one
@@ -24,9 +24,8 @@ settings:
     # host by it). macOS keys the Accessibility grant to the bundle id and pins
     # it to the code requirement captured when you granted it, so a local build
     # sharing the shipping id silently invalidates the notarized build's grant
-    # and vice versa — and two identically named "Beamhook.app" rows in System
-    # Settings are impossible to tell apart. `Official` overrides both below.
-    BEAMHOOK_APP_NAME: Beamhookdev
+    # and vice versa. `Official` overrides both below.
+    BEAMHOOK_APP_NAME: BeamHook
     BEAMHOOK_BUNDLE_ID: com.github.ppixu.beamhook.dev
   configs:
     Official:
